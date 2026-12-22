@@ -227,13 +227,23 @@ typedef struct macro {
 /** @brief One target, and after convert() what Ninja is told about it. */
 typedef struct target {
     char *name;
+    char *stem; /**< stem for `$*` from pattern or suffix inference */
     list prereq;
-    list recipe;   /**< its lines, not expanded */
-    list goals;    /**< what the recipe starts $(MAKE) for */
-    buf script;    /**< the rest of the recipe, as one command line */
-    size_t alias;  /**< when is_alias: the target that stands for this one */
-    bool is_alias; /**< see hand_over() */
+    list order_only; /**< prerequisites after `|` */
+    list recipe;     /**< its lines, not expanded */
+    list goals;      /**< what the recipe starts $(MAKE) for */
+    buf script;      /**< the rest of the recipe, as one command line */
+    size_t alias;    /**< when is_alias: the target that stands for this one */
+    bool is_alias;   /**< see hand_over() */
 } target;
+
+/** @brief A GNU pattern rule (`%.o: %.c`). */
+typedef struct pat_rule {
+    char *target;
+    list prereq;
+    list order_only;
+    list recipe;
+} pat_rule;
 
 static struct {
     macro *v;
@@ -247,9 +257,17 @@ static struct {
     size_t cap;
 } targets;
 
+static struct {
+    pat_rule *v;
+    size_t n;
+    size_t cap;
+} patterns;
+
 static list phony;
 /** @brief Targets of the rule being read, whose recipe lines come next. */
 static list current;
+/** @brief Pattern rule being read, or SIZE_MAX when reading normal targets. */
+static size_t current_pat = SIZE_MAX;
 /** @brief Makefiles loaded via include / .include, tracked for regeneration. */
 static list included;
 
@@ -343,6 +361,25 @@ static void expand(buf *out, const char *s, const target *t, int depth) {
         } else if (s[1] == '<' && t && t->prereq.n) {
             buf_puts(out, t->prereq.v[0]);
             s += 2;
+        } else if (s[1] == '^' && t) {
+            for (size_t i = 0; i < t->prereq.n; i++) {
+                if (i)
+                    buf_puts(out, " ");
+                buf_puts(out, t->prereq.v[i]);
+            }
+            s += 2;
+        } else if (s[1] == '*' && t) {
+            if (t->stem) {
+                buf_puts(out, t->stem);
+            } else {
+                const char *dot = strrchr(t->name, '.');
+                const char *sl = strrchr(t->name, '/');
+                if (dot && (!sl || dot > sl))
+                    buf_put(out, t->name, (size_t)(dot - t->name));
+                else
+                    buf_puts(out, t->name);
+            }
+            s += 2;
         } else if (n && s[2 + n] == close_ch) {
             char *name = copy(s + 2, n);
             const macro *m = find_macro(name);
@@ -360,34 +397,73 @@ static void expand(buf *out, const char *s, const target *t, int depth) {
             free(name);
             s += n + 3;
         } else {
-            die("only $(NAME), ${NAME}, $@, $< and $$ are supported: %.20s", s);
+            die("only $(NAME), ${NAME}, $@, $<, $^, $* and $$ are supported: "
+                "%.20s",
+                s);
         }
     }
 }
 
-/** @brief `targets: prerequisites`, with the colon at `colon`. */
+/** @brief Check whether `s` is a valid pattern name with a single `%`. */
+static bool pattern_name(const char *s) {
+    const char *pct = strchr(s, '%');
+    if (!pct || strchr(pct + 1, '%'))
+        return false;
+    for (const char *p = s; *p; p++)
+        if (*p != '%' && !strchr(PLAIN_CHARS, *p))
+            return false;
+    return true;
+}
+
+/** @brief `targets: prerequisites [| order-only]`, with the colon at `colon`.
+ */
 static void rule_line(const char *s, const char *colon) {
     buf left = {};
     buf right = {};
     char *names = copy(s, (size_t)(colon - s));
     expand(&left, names, nullptr, 0);
     expand(&right, colon + 1, nullptr, 0);
-    if (strpbrk(right.data, "=:;|"))
+    if (strpbrk(right.data, "=:;"))
         die("not a plain rule: %s", s);
+    char *bar = strchr(right.data, '|');
+    const char *order = "";
+    if (bar) {
+        if (strchr(bar + 1, '|'))
+            die("not a plain rule: %s", s);
+        *bar = '\0';
+        order = bar + 1;
+    }
     list_free(&current);
+    current_pat = SIZE_MAX;
     list_add_words(&current, left.data);
-    for (size_t i = 0; i < current.n; i++) {
-        const char *name = current.v[i];
-        if (strcmp(name, ".PHONY") == 0) {
-            list_add_words(&phony, right.data);
-        } else if (strcmp(name, ".POSIX") == 0 ||
-                   strcmp(name, ".SUFFIXES") == 0) {
-            continue; /* nothing Ninja needs to know */
-        } else if (!plain_name(name) ||
-                   (name[0] == '.' && strcmp(name, ".c.o") != 0)) {
-            die("target name: %s", name);
-        } else {
-            list_add_words(&get_target(name)->prereq, right.data);
+    if (current.n == 1 && strchr(current.v[0], '%')) {
+        if (!pattern_name(current.v[0]))
+            die("pattern target: %s", current.v[0]);
+        if (patterns.n == patterns.cap) {
+            patterns.cap = patterns.cap * 2 + 8;
+            patterns.v = grow(patterns.v, patterns.cap, sizeof *patterns.v);
+        }
+        current_pat = patterns.n++;
+        patterns.v[current_pat] = (pat_rule){.target = copy_all(current.v[0])};
+        list_add_words(&patterns.v[current_pat].prereq, right.data);
+        list_add_words(&patterns.v[current_pat].order_only, order);
+        list_free(&current);
+    } else {
+        for (size_t i = 0; i < current.n; i++) {
+            const char *name = current.v[i];
+            if (strcmp(name, ".PHONY") == 0) {
+                list_add_words(&phony, right.data);
+            } else if (strcmp(name, ".POSIX") == 0 ||
+                       strcmp(name, ".SUFFIXES") == 0) {
+                continue; /* nothing Ninja needs to know */
+            } else if (!plain_name(name) ||
+                       (name[0] == '.' && strcmp(name, ".c.o") != 0)) {
+                die("target name: %s", name);
+            } else {
+                target *t = get_target(name);
+                list_add_words(&t->prereq, right.data);
+                list_add_words(&t->order_only, order);
+            }
         }
     }
     free(names);
@@ -933,8 +1009,13 @@ static void read_makefile_file(const char *path, int depth, bool optional) {
         }
         if (!cond_active())
             continue;
-        for (size_t i = 0; i < current.n; i++)
-            list_add(&get_target(current.v[i])->recipe, whole.data, whole.len);
+        if (current_pat != SIZE_MAX) {
+            list_add(&patterns.v[current_pat].recipe, whole.data, whole.len);
+        } else {
+            for (size_t i = 0; i < current.n; i++)
+                list_add(&get_target(current.v[i])->recipe, whole.data,
+                         whole.len);
+        }
     }
     if (cond_depth != start_cond)
         die("unterminated conditional");
@@ -951,12 +1032,160 @@ static void read_makefile(void) {
 /* ---- from make's rules to Ninja's -------------------------------------- */
 
 /**
- * @brief Give a `.o` without a recipe the `.c.o` rule's, and its source as
- *        the first prerequisite.
+ * @brief Match `name` against pattern `pat` (containing one `%`).
+ * @return Heap-allocated stem on match, or nullptr.
+ */
+static char *pat_match(const char *pat, const char *name) {
+    const char *pct = strchr(pat, '%');
+    if (!pct)
+        return nullptr;
+    size_t pre = (size_t)(pct - pat);
+    const char *suf = pct + 1;
+    size_t suf_len = strlen(suf);
+    size_t name_len_v = strlen(name);
+    if (name_len_v <= pre + suf_len)
+        return nullptr;
+    if (strncmp(name, pat, pre) != 0)
+        return nullptr;
+    if (strcmp(name + name_len_v - suf_len, suf) != 0)
+        return nullptr;
+    return copy(name + pre, name_len_v - pre - suf_len);
+}
+
+/** @brief Replace `%` in `pat` with `stem` (or copy `pat` if no `%`). */
+static char *pat_subst(const char *pat, const char *stem) {
+    const char *pct = strchr(pat, '%');
+    if (!pct)
+        return copy_all(pat);
+    buf b = {};
+    buf_put(&b, pat, (size_t)(pct - pat));
+    buf_puts(&b, stem);
+    buf_puts(&b, pct + 1);
+    return b.data;
+}
+
+/** @brief True if every prerequisite of `pr` with `stem` exists or is a target.
+ */
+static bool pat_prereqs_exist(const pat_rule *pr, const char *stem) {
+    if (!pr->prereq.n)
+        return true;
+    for (size_t i = 0; i < pr->prereq.n; i++) {
+        char *p = pat_subst(pr->prereq.v[i], stem);
+        bool ok = find_target(p) != targets.n || access(p, F_OK) == 0;
+        free(p);
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Find the best matching pattern rule for `name`.
+ * @param require_exist If true, only match when substituted prereqs exist.
+ * @param stem_out Receives heap-allocated stem on match.
+ * @return Index into `patterns`, or `patterns.n` if none matched.
+ */
+static size_t find_pattern(const char *name, bool require_exist,
+                           char **stem_out) {
+    if (stem_out)
+        *stem_out = nullptr;
+    size_t fallback = patterns.n;
+    char *fallback_stem = nullptr;
+    for (size_t i = 0; i < patterns.n; i++) {
+        char *stem = pat_match(patterns.v[i].target, name);
+        if (!stem)
+            continue;
+        if (pat_prereqs_exist(&patterns.v[i], stem)) {
+            free(fallback_stem);
+            if (stem_out)
+                *stem_out = stem;
+            else
+                free(stem);
+            return i;
+        }
+        if (!require_exist && fallback == patterns.n) {
+            fallback = i;
+            fallback_stem = stem;
+        } else {
+            free(stem);
+        }
+    }
+    if (fallback != patterns.n) {
+        if (stem_out)
+            *stem_out = fallback_stem;
+        else
+            free(fallback_stem);
+        return fallback;
+    }
+    free(fallback_stem);
+    return patterns.n;
+}
+
+/**
+ * @brief Materialize implicit targets referenced as prerequisites that match a
+ *        pattern rule or `.c.o` suffix rule.
+ */
+static void materialize_implicit(void) {
+    size_t c_o = find_target(".c.o");
+    for (size_t i = 0; i < targets.n; i++) {
+        if (targets.v[i].name[0] == '.')
+            continue;
+        for (size_t j = 0; j < targets.v[i].prereq.n; j++) {
+            const char *p = targets.v[i].prereq.v[j];
+            if (find_target(p) != targets.n)
+                continue;
+            if (find_pattern(p, true, nullptr) != patterns.n) {
+                (void)get_target(p);
+                continue;
+            }
+            size_t n = strlen(p);
+            if (c_o != targets.n && n >= 3 && strcmp(p + n - 2, ".o") == 0) {
+                char *src = copy(p, n);
+                src[n - 1] = 'c';
+                bool ok =
+                    find_target(src) != targets.n || access(src, F_OK) == 0;
+                free(src);
+                if (ok)
+                    (void)get_target(p);
+            }
+        }
+    }
+}
+
+/**
+ * @brief Give a target without a recipe a matching pattern rule's or `.c.o`
+ *        rule's recipe and inferred prerequisites.
  */
 static void infer(target *t) {
+    if (t->recipe.n || list_has(&phony, t->name))
+        return;
+    char *stem = nullptr;
+    size_t pi = find_pattern(t->name, false, &stem);
+    if (pi != patterns.n && stem) {
+        const pat_rule *pr = &patterns.v[pi];
+        list prereq = {};
+        for (size_t i = 0; i < pr->prereq.n; i++) {
+            char *p = pat_subst(pr->prereq.v[i], stem);
+            list_add(&prereq, p, strlen(p));
+            free(p);
+        }
+        list_merge(&prereq, &t->prereq);
+        list_free(&t->prereq);
+        t->prereq = prereq;
+        for (size_t i = 0; i < pr->order_only.n; i++) {
+            char *p = pat_subst(pr->order_only.v[i], stem);
+            if (!list_has(&t->order_only, p))
+                list_add(&t->order_only, p, strlen(p));
+            free(p);
+        }
+        list_merge(&t->recipe, &pr->recipe);
+        free(t->stem);
+        t->stem = stem;
+        return;
+    }
+    free(stem);
     size_t n = strlen(t->name);
-    if (t->recipe.n || n < 3 || strcmp(t->name + n - 2, ".o") != 0)
+    if (n < 3 || strcmp(t->name + n - 2, ".o") != 0)
         return;
     size_t rule = find_target(".c.o");
     if (rule == targets.n)
@@ -969,6 +1198,8 @@ static void infer(target *t) {
     list_free(&t->prereq);
     t->prereq = prereq;
     list_merge(&t->recipe, &targets.v[rule].recipe);
+    free(t->stem);
+    t->stem = copy(t->name, n - 2);
     free(source);
 }
 
@@ -1101,6 +1332,8 @@ static void hand_over(size_t i) {
     target *u = &targets.v[by];
     list_free(&t->prereq);
     list_merge(&t->prereq, &u->prereq);
+    list_free(&t->order_only);
+    list_merge(&t->order_only, &u->order_only);
     list_free(&t->goals);
     list_merge(&t->goals, &u->goals);
     if (u->script.len)
@@ -1163,6 +1396,11 @@ static void put_target(FILE *f, const target *t) {
     for (size_t i = 0; i < needs.n; i++)
         (void)fprintf(f, " %s", needs.v[i]);
     list_free(&needs);
+    if (t->order_only.n) {
+        (void)fputs(" ||", f);
+        for (size_t i = 0; i < t->order_only.n; i++)
+            (void)fprintf(f, " %s", t->order_only.v[i]);
+    }
     (void)fputc('\n', f);
     if (!t->script.len)
         return;
@@ -1261,6 +1499,7 @@ int main(int argc, char **argv) {
         }
     }
     read_makefile();
+    materialize_implicit();
     for (size_t i = 0; i < targets.n; i++) {
         if (targets.v[i].name[0] == '.')
             continue;
@@ -1274,12 +1513,21 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < targets.n; i++) {
         target *t = &targets.v[i];
         free(t->name);
+        free(t->stem);
         list_free(&t->prereq);
+        list_free(&t->order_only);
         list_free(&t->recipe);
         list_free(&t->goals);
         buf_free(&t->script);
     }
     free(targets.v);
+    for (size_t i = 0; i < patterns.n; i++) {
+        free(patterns.v[i].target);
+        list_free(&patterns.v[i].prereq);
+        list_free(&patterns.v[i].order_only);
+        list_free(&patterns.v[i].recipe);
+    }
+    free(patterns.v);
     for (size_t i = 0; i < macros.n; i++) {
         free(macros.v[i].name);
         free(macros.v[i].value);

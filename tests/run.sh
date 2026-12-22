@@ -147,7 +147,49 @@ EOF
 grep -q 'echo "-g -DINC -DBSD"' "$CDIR/build.ninja" || fail "conditionals evaluation mismatch"
 grep -q '^build build.ninja: convert Makefile extra.mk bsd.mk ' "$CDIR/build.ninja" || fail "included files not tracked in build.ninja"
 
-# 7. Unsupported Makefile construct exits with 1.
+# 7. Pattern rules (%.o: %.c), order-only prereqs (|), $^ and $*.
+PDIR="$WORKDIR/pat"
+mkdir -p "$PDIR/src"
+cat > "$PDIR/src/a.c" <<'EOF'
+int helper(void);
+#include <stdio.h>
+int main(void) { printf("%d\n", helper()); return 0; }
+EOF
+cat > "$PDIR/src/b.c" <<'EOF'
+int helper(void) { return 42; }
+EOF
+cat > "$PDIR/Makefile" <<'EOF'
+CC := cc
+OBJS := build/a.o build/b.o
+
+.PHONY: all run
+
+all: build/app
+
+build:
+	mkdir -p $@
+
+build/%.o: src/%.c | build
+	$(CC) -O2 -DMOD=$* -c -o $@ $<
+
+build/app: $(OBJS) | build
+	$(CC) -o $@ $^
+
+run: build/app
+	./build/app
+EOF
+(cd "$PDIR" && "$MK2NINJA") || fail "pattern rule conversion failed"
+grep -q '^build build/a.o: file src/a.c || build$' "$PDIR/build.ninja" || fail "pattern rule output mismatch"
+grep -q 'cc -O2 -DMOD=a -c -o build/a.o src/a.c' "$PDIR/build.ninja" || fail "stem ($*) expansion mismatch"
+grep -q 'cc -o build/app build/a.o build/b.o' "$PDIR/build.ninja" || fail "prereq list ($^) expansion mismatch"
+
+if command -v ninja >/dev/null 2>&1; then
+    (cd "$PDIR" && ninja) || fail "ninja pattern-rule build failed"
+    POUT=$(cd "$PDIR" && ninja run) || fail "ninja pattern-rule run failed"
+    printf '%s\n' "$POUT" | grep -q '42' || fail "unexpected output from pattern-rule app"
+fi
+
+# 8. Unsupported Makefile construct exits with 1.
 BDIR="$WORKDIR/bad"
 mkdir -p "$BDIR"
 printf 'not a valid line\n' > "$BDIR/Makefile"

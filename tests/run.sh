@@ -103,7 +103,51 @@ EOF
 (cd "$MDIR" && "$MK2NINJA") || fail "macro operators conversion failed"
 grep -q 'echo "second first extra first-done default-d -Wall -Wextra"' "$MDIR/build.ninja" || fail "macro operators expansion mismatch"
 
-# 6. Unsupported Makefile construct exits with 1.
+# 6. GNU/BSD conditionals and include directives.
+CDIR="$WORKDIR/cond"
+mkdir -p "$CDIR"
+cat > "$CDIR/extra.mk" <<'EOF'
+FROM_INC = yes
+EOF
+cat > "$CDIR/bsd.mk" <<'EOF'
+BSD_INC = ok
+EOF
+cat > "$CDIR/Makefile" <<'EOF'
+MODE = debug
+include extra.mk
+-include nonexistent.mk
+.include "bsd.mk"
+.-include "also-missing.mk"
+
+ifeq ($(MODE),release)
+  OPT = -O3
+else ifeq ($(MODE),debug)
+  OPT = -g
+else
+  OPT = -O0
+endif
+
+ifdef FROM_INC
+  INC_FLAG = -DINC
+endif
+
+.if defined(BSD_INC) && ${MODE} != "release"
+  BSD_FLAG = -DBSD
+.elif ${MODE} == "release"
+  BSD_FLAG = -DREL
+.else
+  BSD_FLAG = -DOTHER
+.endif
+
+.PHONY: show
+show:
+	@echo "$(OPT) $(INC_FLAG) $(BSD_FLAG)"
+EOF
+(cd "$CDIR" && "$MK2NINJA") || fail "conditionals/include conversion failed"
+grep -q 'echo "-g -DINC -DBSD"' "$CDIR/build.ninja" || fail "conditionals evaluation mismatch"
+grep -q '^build build.ninja: convert Makefile extra.mk bsd.mk ' "$CDIR/build.ninja" || fail "included files not tracked in build.ninja"
+
+# 7. Unsupported Makefile construct exits with 1.
 BDIR="$WORKDIR/bad"
 mkdir -p "$BDIR"
 printf 'not a valid line\n' > "$BDIR/Makefile"

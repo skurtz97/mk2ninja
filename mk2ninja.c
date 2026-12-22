@@ -50,8 +50,10 @@ static const char SUBMAKE[] = "$(MAKE)";
 #define PLAIN_CHARS NAME_CHARS "./+-"
 static const char BLANKS[] = " \t";
 
-/** @brief Deepest nesting of macros in macros: more is one naming itself. */
+/** @brief Deepest nesting of macros, includes, and conditionals. */
 static constexpr int EXPAND_MAX = 32;
+static constexpr int INCLUDE_MAX = 32;
+static constexpr int COND_MAX = 64;
 
 #ifdef __MVS__
 static constexpr bool ON_ZOS = true;
@@ -75,16 +77,19 @@ typedef struct list {
     size_t cap;
 } list;
 
-/** @brief Line of the Makefile being read, or 0. */
+/** @brief Current file and line being read, or nullptr / 0. */
+static const char *cur_file;
 static int lineno;
 
 /**
- * @brief Report an error, with the line when one is being read, and exit.
+ * @brief Report an error, with the file and line when one is being read, and
+ *        exit.
  */
 [[noreturn]] static void die(const char *fmt, ...) {
     va_list ap;
     if (lineno)
-        (void)fprintf(stderr, "mk2ninja: %s:%d: ", INPUT, lineno);
+        (void)fprintf(stderr, "mk2ninja: %s:%d: ", cur_file ? cur_file : INPUT,
+                      lineno);
     else
         (void)fputs("mk2ninja: ", stderr);
     va_start(ap, fmt);
@@ -245,6 +250,22 @@ static struct {
 static list phony;
 /** @brief Targets of the rule being read, whose recipe lines come next. */
 static list current;
+/** @brief Makefiles loaded via include / .include, tracked for regeneration. */
+static list included;
+
+typedef struct cond_frame {
+    bool parent_active;
+    bool branch_taken;
+    bool active;
+    bool seen_else;
+} cond_frame;
+
+static cond_frame cond_stack[COND_MAX];
+static int cond_depth;
+
+static bool cond_active(void) {
+    return cond_depth == 0 || cond_stack[cond_depth - 1].active;
+}
 
 static macro *find_macro(const char *name) {
     for (size_t i = 0; i < macros.n; i++)
@@ -402,13 +423,409 @@ static void append_macro(const char *name, const char *val) {
     buf_free(&combined);
 }
 
+/** @brief Trim trailing blanks from `s` in place. */
+static void rtrim(char *s) {
+    size_t n = strlen(s);
+    while (n && strchr(BLANKS, s[n - 1]))
+        s[--n] = '\0';
+}
+
+/** @brief Check whether macro `name` is defined and non-empty. */
+static bool is_defined(const char *name) {
+    const macro *m = find_macro(name);
+    if (m) {
+        buf exp = {};
+        if (m->simple)
+            buf_puts(&exp, m->value);
+        else
+            expand(&exp, m->value, nullptr, 0);
+        bool non_empty = exp.len > 0;
+        buf_free(&exp);
+        return non_empty;
+    }
+    const char *env = getenv(name);
+    return env && *env;
+}
+
+/** @brief Evaluate GNU `ifeq` / `ifneq` argument: `(a,b)`, `'a' 'b'`, `"a"
+ * "b"`. */
+static bool eval_gnu_eq(const char *arg) {
+    skip_blanks(&arg);
+    buf left = {};
+    buf right = {};
+    if (*arg == '(') {
+        arg++;
+        const char *comma = nullptr;
+        int parens = 0;
+        for (const char *p = arg; *p; p++) {
+            if (*p == '(') {
+                parens++;
+            } else if (*p == ')') {
+                if (parens == 0) {
+                    if (!comma)
+                        die("malformed ifeq/ifneq: %s", arg);
+                    char *a = copy(arg, (size_t)(comma - arg));
+                    char *b = copy(comma + 1, (size_t)(p - comma - 1));
+                    const char *ap = a;
+                    const char *bp = b;
+                    skip_blanks(&ap);
+                    skip_blanks(&bp);
+                    rtrim(a);
+                    rtrim(b);
+                    expand(&left, ap, nullptr, 0);
+                    expand(&right, bp, nullptr, 0);
+                    free(a);
+                    free(b);
+                    bool eq = strcmp(left.data ? left.data : "",
+                                     right.data ? right.data : "") == 0;
+                    buf_free(&left);
+                    buf_free(&right);
+                    return eq;
+                }
+                parens--;
+            } else if (*p == ',' && parens == 0 && !comma) {
+                comma = p;
+            }
+        }
+        die("unterminated ifeq/ifneq: %s", arg);
+    }
+    if (*arg == '\'' || *arg == '"') {
+        char q1 = *arg++;
+        const char *end1 = strchr(arg, q1);
+        if (!end1)
+            die("unterminated quote in ifeq/ifneq");
+        char *a = copy(arg, (size_t)(end1 - arg));
+        arg = end1 + 1;
+        skip_blanks(&arg);
+        if (*arg != '\'' && *arg != '"')
+            die("expected second quoted string in ifeq/ifneq");
+        char q2 = *arg++;
+        const char *end2 = strchr(arg, q2);
+        if (!end2)
+            die("unterminated quote in ifeq/ifneq");
+        char *b = copy(arg, (size_t)(end2 - arg));
+        expand(&left, a, nullptr, 0);
+        expand(&right, b, nullptr, 0);
+        free(a);
+        free(b);
+        bool eq = strcmp(left.data ? left.data : "",
+                         right.data ? right.data : "") == 0;
+        buf_free(&left);
+        buf_free(&right);
+        return eq;
+    }
+    die("malformed ifeq/ifneq: %s", arg);
+}
+
+/** @brief Evaluate GNU `ifdef` / `ifndef` argument. */
+static bool eval_gnu_def(const char *arg) {
+    skip_blanks(&arg);
+    buf name = {};
+    expand(&name, arg, nullptr, 0);
+    if (name.data)
+        rtrim(name.data);
+    bool def = name.data && is_defined(name.data);
+    buf_free(&name);
+    return def;
+}
+
+/** @brief Unquote a BSD `.if` operand and expand macros in it. */
+static void bsd_operand(buf *out, const char *s, size_t n) {
+    while (n && strchr(BLANKS, *s)) {
+        s++;
+        n--;
+    }
+    while (n && strchr(BLANKS, s[n - 1]))
+        n--;
+    if (n >= 2 && ((s[0] == '"' && s[n - 1] == '"') ||
+                   (s[0] == '\'' && s[n - 1] == '\''))) {
+        s++;
+        n -= 2;
+    }
+    char *tmp = copy(s, n);
+    expand(out, tmp, nullptr, 0);
+    free(tmp);
+}
+
+/** @brief Find top-level two-char operator `op` outside quotes/parens. */
+static const char *find_top_op(const char *s, const char *op) {
+    int parens = 0;
+    char quote = '\0';
+    for (const char *p = s; *p; p++) {
+        if (quote) {
+            if (*p == quote)
+                quote = '\0';
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            quote = *p;
+        } else if (*p == '(' || *p == '{') {
+            parens++;
+        } else if ((*p == ')' || *p == '}') && parens > 0) {
+            parens--;
+        } else if (parens == 0 && p[0] == op[0] && p[1] == op[1]) {
+            return p;
+        }
+    }
+    return nullptr;
+}
+
+/** @brief Evaluate a BSD `.if` / `.elif` expression. */
+static bool eval_bsd_expr(const char *expr) {
+    skip_blanks(&expr);
+    size_t len = strlen(expr);
+    while (len && strchr(BLANKS, expr[len - 1]))
+        len--;
+    char *s = copy(expr, len);
+    const char *p = find_top_op(s, "||");
+    if (p) {
+        char *lhs = copy(s, (size_t)(p - s));
+        bool res = eval_bsd_expr(lhs) || eval_bsd_expr(p + 2);
+        free(lhs);
+        free(s);
+        return res;
+    }
+    p = find_top_op(s, "&&");
+    if (p) {
+        char *lhs = copy(s, (size_t)(p - s));
+        bool res = eval_bsd_expr(lhs) && eval_bsd_expr(p + 2);
+        free(lhs);
+        free(s);
+        return res;
+    }
+    if (s[0] == '!') {
+        bool res = !eval_bsd_expr(s + 1);
+        free(s);
+        return res;
+    }
+    if (s[0] == '(' && len >= 2 && s[len - 1] == ')') {
+        int depth = 0;
+        bool wraps = true;
+        for (size_t i = 0; i + 1 < len; i++) {
+            if (s[i] == '(')
+                depth++;
+            else if (s[i] == ')' && --depth == 0)
+                wraps = false;
+        }
+        if (wraps) {
+            s[len - 1] = '\0';
+            bool res = eval_bsd_expr(s + 1);
+            free(s);
+            return res;
+        }
+    }
+    p = find_top_op(s, "==");
+    if (!p)
+        p = find_top_op(s, "!=");
+    if (p) {
+        bool want_eq = p[0] == '=';
+        buf left = {};
+        buf right = {};
+        bsd_operand(&left, s, (size_t)(p - s));
+        bsd_operand(&right, p + 2, strlen(p + 2));
+        bool eq = strcmp(left.data ? left.data : "",
+                         right.data ? right.data : "") == 0;
+        buf_free(&left);
+        buf_free(&right);
+        free(s);
+        return want_eq ? eq : !eq;
+    }
+    const char *q = s;
+    if (skip(&q, "defined(") && len > 9 && s[len - 1] == ')') {
+        char *name = copy(q, (size_t)(s + len - 1 - q));
+        rtrim(name);
+        const char *np = name;
+        skip_blanks(&np);
+        bool def = find_macro(np) != nullptr || getenv(np) != nullptr;
+        free(name);
+        free(s);
+        return def;
+    }
+    q = s;
+    if (skip(&q, "empty(") && len > 7 && s[len - 1] == ')') {
+        char *name = copy(q, (size_t)(s + len - 1 - q));
+        rtrim(name);
+        const char *np = name;
+        skip_blanks(&np);
+        bool emp = !is_defined(np);
+        free(name);
+        free(s);
+        return emp;
+    }
+    buf val = {};
+    bsd_operand(&val, s, len);
+    bool truthy = val.len > 0 && strcmp(val.data, "0") != 0;
+    buf_free(&val);
+    free(s);
+    return truthy;
+}
+
+static void cond_push(bool cond) {
+    if (cond_depth >= COND_MAX)
+        die("conditionals nested too deeply");
+    bool parent = cond_active();
+    bool take = parent && cond;
+    cond_stack[cond_depth++] = (cond_frame){
+        .parent_active = parent,
+        .branch_taken = take,
+        .active = take,
+        .seen_else = false,
+    };
+}
+
+static bool match_keyword(const char **s, const char *kw) {
+    const char *p = *s;
+    if (!skip(&p, kw))
+        return false;
+    if (*p && !strchr(BLANKS, *p) && *p != '(' && *p != '\'' && *p != '"')
+        return false;
+    *s = p;
+    return true;
+}
+
+/**
+ * @brief Handle GNU/BSD conditional directives.
+ * @return true if the line was a conditional directive.
+ */
+static bool try_conditional(const char *s) {
+    skip_blanks(&s);
+    const char *p = s;
+    bool active = cond_active();
+    if (match_keyword(&p, "ifeq")) {
+        cond_push(active && eval_gnu_eq(p));
+        return true;
+    }
+    p = s;
+    if (match_keyword(&p, "ifneq")) {
+        cond_push(active && !eval_gnu_eq(p));
+        return true;
+    }
+    p = s;
+    if (match_keyword(&p, "ifdef") || match_keyword(&p, ".ifdef")) {
+        cond_push(active && eval_gnu_def(p));
+        return true;
+    }
+    p = s;
+    if (match_keyword(&p, "ifndef") || match_keyword(&p, ".ifndef")) {
+        cond_push(active && !eval_gnu_def(p));
+        return true;
+    }
+    p = s;
+    if (match_keyword(&p, ".if")) {
+        cond_push(active && eval_bsd_expr(p));
+        return true;
+    }
+    p = s;
+    if (match_keyword(&p, ".elif")) {
+        if (!cond_depth || cond_stack[cond_depth - 1].seen_else)
+            die("unexpected .elif");
+        cond_frame *f = &cond_stack[cond_depth - 1];
+        if (f->parent_active && !f->branch_taken && eval_bsd_expr(p)) {
+            f->active = true;
+            f->branch_taken = true;
+        } else {
+            f->active = false;
+        }
+        return true;
+    }
+    p = s;
+    if (match_keyword(&p, "else") || match_keyword(&p, ".else")) {
+        if (!cond_depth || cond_stack[cond_depth - 1].seen_else)
+            die("unexpected else");
+        cond_frame *f = &cond_stack[cond_depth - 1];
+        skip_blanks(&p);
+        if (*p) {
+            /* GNU `else ifeq ...` / `else ifdef ...` */
+            const char *q = p;
+            bool take = false;
+            if (match_keyword(&q, "ifeq"))
+                take = f->parent_active && !f->branch_taken && eval_gnu_eq(q);
+            else if (match_keyword(&q, "ifneq"))
+                take = f->parent_active && !f->branch_taken && !eval_gnu_eq(q);
+            else if (match_keyword(&q, "ifdef"))
+                take = f->parent_active && !f->branch_taken && eval_gnu_def(q);
+            else if (match_keyword(&q, "ifndef"))
+                take = f->parent_active && !f->branch_taken && !eval_gnu_def(q);
+            else
+                die("not understood after else: %s", p);
+            f->active = take;
+            if (take)
+                f->branch_taken = true;
+            return true;
+        }
+        f->seen_else = true;
+        f->active = f->parent_active && !f->branch_taken;
+        if (f->active)
+            f->branch_taken = true;
+        return true;
+    }
+    p = s;
+    if (match_keyword(&p, "endif") || match_keyword(&p, ".endif")) {
+        if (!cond_depth)
+            die("unexpected endif");
+        cond_depth--;
+        return true;
+    }
+    return false;
+}
+
+static void read_makefile_file(const char *path, int depth, bool optional);
+
+/** @brief Handle GNU `include`/`-include`/`sinclude` and BSD `.include`. */
+static bool try_include(const char *s, int depth) {
+    skip_blanks(&s);
+    const char *p = s;
+    bool optional = false;
+    bool bsd = false;
+    if (match_keyword(&p, "include")) {
+        optional = false;
+    } else if (match_keyword(&p, "-include") || match_keyword(&p, "sinclude")) {
+        optional = true;
+    } else if (match_keyword(&p, ".include")) {
+        optional = false;
+        bsd = true;
+    } else if (match_keyword(&p, ".-include") ||
+               match_keyword(&p, ".sinclude")) {
+        optional = true;
+        bsd = true;
+    } else {
+        return false;
+    }
+    buf exp = {};
+    expand(&exp, p, nullptr, 0);
+    list files = {};
+    list_add_words(&files, exp.data ? exp.data : "");
+    for (size_t i = 0; i < files.n; i++) {
+        char *f = files.v[i];
+        size_t n = strlen(f);
+        if (bsd && n >= 2 &&
+            ((f[0] == '"' && f[n - 1] == '"') ||
+             (f[0] == '<' && f[n - 1] == '>'))) {
+            f[n - 1] = '\0';
+            f++;
+        }
+        read_makefile_file(f, depth + 1, optional);
+    }
+    list_free(&files);
+    buf_free(&exp);
+    return true;
+}
+
 /** @brief A line that is not part of a recipe. */
-static void plain_line(char *s) {
+static void plain_line(char *s, int depth) {
     char *comment = strchr(s, '#');
     if (comment)
         *comment = '\0';
     if (strspn(s, BLANKS) == strlen(s))
         return;
+    if (try_conditional(s))
+        return;
+    if (!cond_active())
+        return;
+    if (try_include(s, depth))
+        return;
+    while (*s == ' ')
+        s++;
     size_t n = name_len(s);
     if (n) {
         const char *op = s + n + strspn(s + n, BLANKS);
@@ -443,37 +860,55 @@ static void plain_line(char *s) {
     die("not understood: %s", s);
 }
 
-/** @brief Read the whole Makefile as one string. */
-static void read_input(buf *text) {
-    int fd = open(INPUT, O_RDONLY);
-    if (fd < 0)
-        die("%s: %s (run it in the source directory)", INPUT, strerror(errno));
+/** @brief Read a Makefile as one string. Returns false if optional and missing.
+ */
+static bool read_input(const char *path, buf *text, bool optional) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        if (optional && errno == ENOENT)
+            return false;
+        if (strcmp(path, INPUT) == 0)
+            die("%s: %s (run it in the source directory)", path,
+                strerror(errno));
+        die("%s: %s", path, strerror(errno));
+    }
     char block[8192];
     ssize_t n;
     while ((n = read(fd, block, sizeof block)) != 0) {
         if (n > 0)
             buf_put(text, block, (size_t)n);
         else if (errno != EINTR)
-            die("%s: %s", INPUT, strerror(errno));
+            die("%s: %s", path, strerror(errno));
     }
     (void)close(fd);
     buf_puts(text, "");
     if (strlen(text->data) != text->len)
-        die("%s: not a text file", INPUT);
+        die("%s: not a text file", path);
+    return true;
 }
 
 /**
- * @brief Read the Makefile into macros, targets and phony.
+ * @brief Read a Makefile (or included file) into macros, targets and phony.
  *
  * A backslash at the end of a line joins the next.  In a recipe make leaves
  * the pair to the shell, which drops it; make itself drops the tab.
  */
-static void read_makefile(void) {
+static void read_makefile_file(const char *path, int depth, bool optional) {
+    if (depth > INCLUDE_MAX)
+        die("includes nested too deeply: %s", path);
     buf text = {};
+    if (!read_input(path, &text, optional))
+        return;
+    if (depth > 0 && !list_has(&included, path))
+        list_add(&included, path, strlen(path));
+    const char *prev_file = cur_file;
+    int prev_line = lineno;
+    int start_cond = cond_depth;
+    cur_file = path;
+    lineno = 0;
     buf whole = {};
     bool recipe = false;
     bool joining = false;
-    read_input(&text);
     const char *next = text.data;
     while (*next) {
         const char *s = next;
@@ -493,15 +928,24 @@ static void read_makefile(void) {
         if (joining && *next)
             continue;
         if (!recipe) {
-            plain_line(whole.data);
+            plain_line(whole.data, depth);
             continue;
         }
+        if (!cond_active())
+            continue;
         for (size_t i = 0; i < current.n; i++)
             list_add(&get_target(current.v[i])->recipe, whole.data, whole.len);
     }
+    if (cond_depth != start_cond)
+        die("unterminated conditional");
     buf_free(&text);
     buf_free(&whole);
-    lineno = 0;
+    cur_file = prev_file;
+    lineno = prev_line;
+}
+
+static void read_makefile(void) {
+    read_makefile_file(INPUT, 0, false);
 }
 
 /* ---- from make's rules to Ninja's -------------------------------------- */
@@ -771,6 +1215,9 @@ static void write_ninja(int argc, char *const *argv) {
                   "\n"
                   "build %s: convert %s",
                   OUTPUT, INPUT);
+    for (size_t i = 0; i < included.n; i++)
+        if (plain_name(included.v[i]))
+            (void)fprintf(f, " %s", included.v[i]);
     if (track_self)
         (void)fprintf(f, " %s", prog);
     (void)fputc('\n', f);
@@ -840,5 +1287,6 @@ int main(int argc, char **argv) {
     free(macros.v);
     list_free(&phony);
     list_free(&current);
+    list_free(&included);
     return 0;
 }

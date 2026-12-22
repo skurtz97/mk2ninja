@@ -211,11 +211,12 @@ static bool plain_name(const char *s) {
 
 /* ---- the Makefile ------------------------------------------------------ */
 
-/** @brief `NAME = value`, the value not expanded. */
+/** @brief `NAME = value` (or `:=`, `?=`, `+=`). */
 typedef struct macro {
     char *name;
     char *value;
-    bool given; /**< on the command line, which beats the Makefile */
+    bool given;  /**< on the command line, which beats the Makefile */
+    bool simple; /**< `:=` / `::=`: already expanded, do not re-expand */
 } macro;
 
 /** @brief One target, and after convert() what Ninja is told about it. */
@@ -252,7 +253,8 @@ static macro *find_macro(const char *name) {
     return nullptr;
 }
 
-static void set_macro(const char *name, const char *value, bool given) {
+static void set_macro(const char *name, const char *value, bool given,
+                      bool simple) {
     macro *m = find_macro(name);
     if (!m) {
         if (macros.n == macros.cap) {
@@ -267,6 +269,7 @@ static void set_macro(const char *name, const char *value, bool given) {
     free(m->value);
     m->value = copy_all(value);
     m->given = given;
+    m->simple = simple;
 }
 
 /** @brief Index of a target, or targets.n if the Makefile has none. */
@@ -308,7 +311,8 @@ static void expand(buf *out, const char *s, const target *t, int depth) {
         s += n;
         if (!*s)
             return;
-        n = s[1] == '(' ? name_len(s + 2) : 0;
+        char close_ch = s[1] == '(' ? ')' : s[1] == '{' ? '}' : '\0';
+        n = close_ch ? name_len(s + 2) : 0;
         if (s[1] == '$') {
             buf_puts(out, "$");
             s += 2;
@@ -318,20 +322,24 @@ static void expand(buf *out, const char *s, const target *t, int depth) {
         } else if (s[1] == '<' && t && t->prereq.n) {
             buf_puts(out, t->prereq.v[0]);
             s += 2;
-        } else if (n && s[2 + n] == ')') {
+        } else if (n && s[2 + n] == close_ch) {
             char *name = copy(s + 2, n);
             const macro *m = find_macro(name);
             const char *value = getenv(name);
-            if (m)
-                expand(out, m->value, t, depth + 1);
-            else if (strncmp(s, SUBMAKE, strlen(SUBMAKE)) == 0)
+            if (m) {
+                if (m->simple)
+                    buf_puts(out, m->value);
+                else
+                    expand(out, m->value, t, depth + 1);
+            } else if (strcmp(name, "MAKE") == 0) {
                 buf_puts(out, SUBMAKE);
-            else
+            } else {
                 buf_puts(out, value ? value : "");
+            }
             free(name);
             s += n + 3;
         } else {
-            die("only $(NAME), $@, $< and $$ are supported: %.20s", s);
+            die("only $(NAME), ${NAME}, $@, $< and $$ are supported: %.20s", s);
         }
     }
 }
@@ -366,6 +374,34 @@ static void rule_line(const char *s, const char *colon) {
     buf_free(&right);
 }
 
+/** @brief Append `val` to macro `name`, respecting simple vs recursive mode. */
+static void append_macro(const char *name, const char *val) {
+    macro *m = find_macro(name);
+    if (m && m->given)
+        return;
+    buf combined = {};
+    bool simple = m && m->simple;
+    if (m) {
+        buf_puts(&combined, m->value);
+    } else {
+        const char *env = getenv(name);
+        if (env)
+            buf_puts(&combined, env);
+    }
+    buf rhs = {};
+    const char *add = val;
+    if (simple) {
+        expand(&rhs, val, nullptr, 0);
+        add = rhs.data ? rhs.data : "";
+    }
+    if (combined.len && *add)
+        buf_puts(&combined, " ");
+    buf_puts(&combined, add);
+    set_macro(name, combined.data ? combined.data : "", false, simple);
+    buf_free(&rhs);
+    buf_free(&combined);
+}
+
 /** @brief A line that is not part of a recipe. */
 static void plain_line(char *s) {
     char *comment = strchr(s, '#');
@@ -373,18 +409,38 @@ static void plain_line(char *s) {
         *comment = '\0';
     if (strspn(s, BLANKS) == strlen(s))
         return;
+    size_t n = name_len(s);
+    if (n) {
+        const char *op = s + n + strspn(s + n, BLANKS);
+        if (op[0] == '=' || (op[0] == ':' && op[1] == '=') ||
+            (op[0] == ':' && op[1] == ':' && op[2] == '=') ||
+            (op[0] == '?' && op[1] == '=') || (op[0] == '+' && op[1] == '=')) {
+            char kind = op[0];
+            const char *val = op + (kind == '=' ? 1 : (op[1] == ':' ? 3 : 2));
+            skip_blanks(&val);
+            s[n] = '\0';
+            if (kind == '=') {
+                set_macro(s, val, false, false);
+            } else if (kind == ':') {
+                buf exp = {};
+                expand(&exp, val, nullptr, 0);
+                set_macro(s, exp.data ? exp.data : "", false, true);
+                buf_free(&exp);
+            } else if (kind == '?') {
+                if (!find_macro(s) && !getenv(s))
+                    set_macro(s, val, false, false);
+            } else {
+                append_macro(s, val);
+            }
+            return;
+        }
+    }
     const char *p = strpbrk(s, ":=");
     if (p && *p == ':' && p[1] != '=' && !strspn(s, BLANKS)) {
         rule_line(s, p);
         return;
     }
-    size_t n = name_len(s);
-    if (!p || *p != '=' || !n || s + n + strspn(s + n, BLANKS) != p)
-        die("not understood: %s", s);
-    p++;
-    skip_blanks(&p);
-    s[n] = '\0';
-    set_macro(s, p, false);
+    die("not understood: %s", s);
 }
 
 /** @brief Read the whole Makefile as one string. */
@@ -744,7 +800,7 @@ static bool set_from_argument(const char *arg) {
               !strchr(value, '\n');
     if (ok) {
         *value++ = '\0';
-        set_macro(name, value, true);
+        set_macro(name, value, true, false);
     }
     free(name);
     return ok;

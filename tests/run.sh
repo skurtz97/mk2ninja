@@ -82,14 +82,35 @@ RC=$?
 set -e
 [ "$RC" -eq 2 ] || fail "expected exit 2 for bad argument, got $RC"
 
-# 5. Unsupported Makefile construct exits with 1.
+# 5. GNU/BSD macro operators (:=, ::=, ?=, +=) and ${VAR} expansion.
+MDIR="$WORKDIR/macros"
+mkdir -p "$MDIR"
+cat > "$MDIR/Makefile" <<'EOF'
+A = first
+B := $(A)
+A = second
+C ::= ${B}-done
+D ?= default-d
+D ?= ignored-d
+E = -Wall
+E += -Wextra
+B += extra
+
+.PHONY: show
+show:
+	@echo "$(A) $(B) ${C} $(D) $(E)"
+EOF
+(cd "$MDIR" && "$MK2NINJA") || fail "macro operators conversion failed"
+grep -q 'echo "second first extra first-done default-d -Wall -Wextra"' "$MDIR/build.ninja" || fail "macro operators expansion mismatch"
+
+# 6. Unsupported Makefile construct exits with 1.
 BDIR="$WORKDIR/bad"
 mkdir -p "$BDIR"
-printf 'FOO := bar\n' > "$BDIR/Makefile"
+printf 'not a valid line\n' > "$BDIR/Makefile"
 set +e
 (cd "$BDIR" && "$MK2NINJA" 2>/dev/null)
 RC=$?
 set -e
-[ "$RC" -eq 1 ] || fail "expected exit 1 for := assignment, got $RC"
+[ "$RC" -eq 1 ] || fail "expected exit 1 for invalid line, got $RC"
 
 printf 'PASS: all mk2ninja tests passed\n'

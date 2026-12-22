@@ -1,0 +1,6 @@
+mk2ninja
+*.o
+build.ninja
+build.ninja.new
+.ninja_log
+.ninja_deps

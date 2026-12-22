@@ -1,6 +1,6 @@
 # mk2ninja
 
-A small, standalone C23 program that converts a strictly POSIX `Makefile` into a `build.ninja` file.
+A small, standalone C23 program that converts POSIX, GNU, and BSD `Makefile`s into a `build.ninja` file.
 
 The `Makefile` stays the single source of truth for the build: `build.ninja` is generated, not committed, and Ninja automatically regenerates it when `Makefile` (or a local `mk2ninja` binary) changes.
 
@@ -38,13 +38,13 @@ Passing `NAME=value` sets a macro just like on `make`'s command line (e.g., `mk2
 
 ## What it converts
 
-- **File targets** become Ninja `file` build statements with expanded macros and prerequisites.
-- **`.PHONY` targets with recipes** become Ninja `task` rules in the `console` pool so they always run interactively when requested.
-- **`.c.o` suffix rules** are inferred for `.o` targets without explicit recipes.
-- **Sub-make goals** (`$(MAKE) target1 target2 && ...`) are lifted into Ninja prerequisites so Ninja schedules the build graph directly.
-- **z/OS vs. POSIX `uname` branches** (`if uname -s | grep OS/390; then $(MAKE) ...; else $(MAKE) ...; fi`) are resolved for the current host, and `build.ninja` is tagged ISO8859-1 (CCSID 819) when compiled on z/OS in ASCII mode.
+- **Macros & operators:** `=`, `:=`, `::=`, `?=`, `+=`, both `$(NAME)` and `${NAME}` expansion, and automatic variables `$@`, `$<`, `$^`, `$*`, `$$`.
+- **Conditionals:** GNU `ifeq`/`ifneq`/`ifdef`/`ifndef`/`else`/`endif` (including `else ifeq ...`) and BSD `.if`/`.elif`/`.ifdef`/`.ifndef`/`.else`/`.endif` (with `defined()`, `empty()`, `==`, `!=`, `&&`, `||`, `!`).
+- **Includes:** GNU `include`/`-include`/`sinclude` and BSD `.include`/`.-include`/`.sinclude` (tracked automatically as inputs to `build.ninja`).
+- **Rules:** File targets, `.PHONY` tasks (`pool = console`), GNU pattern rules (`build/%.o: src/%.c`), `.c.o` suffix rules, and order-only prerequisites (`|`, emitted as Ninja `||`).
+- **Sub-make & z/OS:** `$(MAKE) target1 target2 && ...` goals are lifted into Ninja prerequisites, `if uname -s | grep OS/390; then $(MAKE) ...; else $(MAKE) ...; fi` branches are resolved for the current host, and `build.ninja` is tagged ISO8859-1 (CCSID 819) when compiled on z/OS in ASCII mode.
 
-`mk2ninja` intentionally rejects non-POSIX extensions (such as `:=`, `?=`, `ifeq`, or GNU pattern rules) with an error instead of guessing.
+`mk2ninja` stops with a diagnostic on constructs it does not understand rather than guessing.
 
 ## Development
 
